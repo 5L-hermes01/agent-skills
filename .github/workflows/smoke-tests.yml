@@ -17,9 +17,10 @@ jobs:
           echo "=== Smoke Tests ==="
           echo "Repo checkout: OK"
 
-          # Check no secrets leaked
+          # Check no secrets leaked (exact token shapes, not bare prefixes —
+          # the security-audit skill documents the prefixes themselves)
           echo "Checking for leaked secrets..."
-          if grep -rn 'ghp_\|ghs_\|sk-[a-zA-Z0-9]\{20,\}\|xox[bpsa]-' . \
+          if grep -rn 'ghp_[A-Za-z0-9]\{36\}\|gho_[A-Za-z0-9]\{36\}\|ghs_[A-Za-z0-9]\{36\}\|github_pat_[A-Za-z0-9_]\{20,\}\|sk-[A-Za-z0-9]\{20,\}\|sk-ant-[A-Za-z0-9_-]\{20,\}\|AKIA[0-9A-Z]\{16\}\|xox[baprs]-[A-Za-z0-9-]\{10,\}\|Bearer[[:space:]][A-Za-z0-9._-]\{20,\}' . \
             --include='*.md' --include='*.yaml' --include='*.yml' \
             --include='*.json' --include='*.txt' --include='*.py' \
             --include='*.sh' 2>/dev/null \

@@ -1,6 +1,6 @@
 # ft-reader
 
-Programmatic FT.com access (headlines, articles, audio MP3s, MyFT saved list) using the user's authenticated browser session. JSON output for agent consumption. 30-day article/audio cache.
+Programmatic FT.com access (headlines, articles, search, audio MP3s, MyFT saved list) using the user's authenticated browser session. JSON output for agent consumption. 30-day article/audio/search cache.
 
 > **Not affiliated with the Financial Times.** Uses the user's own session and follows polite rate-limiting (350ms spacing, backoff on 429/503). Respect FT's terms of service and your account's usage limits.
 
@@ -64,6 +64,7 @@ If you only need headlines/article/audio (not MyFT), you can instead set `FT_SES
 ```sh
 ft headlines --section world --limit 5     # JSON: top 5 World headlines
 ft article <uuid-or-ft-url>                # JSON: title, byline, body, audio
+ft search "romjul" --limit 5               # JSON: search results
 ft audio <uuid-or-ft-url> --download       # download MP3 to ./cache/
 ft myft --limit 50 --download-audio        # JSON list of saved articles + MP3s
 ```
@@ -84,7 +85,7 @@ All three point at the same `ft` CLI and document the same JSON contract (`schem
 
 `cache/` in this directory by default. Override with `FT_CACHE_DIR=/some/path`. TTL is tiered:
 
-- Article body, MP3 file: **30 days**
+- Article body, MP3 file, search results: **30 days**
 - `/structure/v14` (front + sections), MyFT list, audio-availability check: **1 hour**
 
 `--no-cache` bypasses on read and write.
