@@ -12,6 +12,7 @@ from .audio import get_audio
 from .client import FTError
 from .headlines import get_headlines
 from .myft import get_myft
+from .search import get_search
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -39,6 +40,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     pm.add_argument("--download-audio", action="store_true")
     add_common_flags(pm)
 
+    ps = sub.add_parser("search", help="Query FT content (app-api newssearch; cached 30d).")
+    ps.add_argument("query", help="Search query string.")
+    ps.add_argument("--limit", type=int, default=5, help="Max results (default 5).")
+    ps.add_argument("--date-from", dest="date_from", help="Restrict to items published on/after YYYYMMDD.")
+    ps.add_argument("--date-to", dest="date_to", help="Restrict to items published on/before YYYYMMDD.")
+    add_common_flags(ps)
+
     args = p.parse_args(argv)
 
     try:
@@ -51,6 +59,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         elif args.cmd == "myft":
             payload = get_myft(limit=args.limit, download_audio=args.download_audio,
                                no_cache=args.no_cache)
+        elif args.cmd == "search":
+            payload = get_search(args.query, limit=args.limit, date_from=args.date_from,
+                                 date_to=args.date_to, no_cache=args.no_cache)
         else:
             p.error(f"unknown command {args.cmd}")
             return 1

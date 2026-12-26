@@ -11,6 +11,7 @@ ft headlines [--section <id>] [--limit N] [--no-cache] [--json-errors]
 ft article <uuid-or-url> [--no-cache] [--json-errors]
 ft audio <uuid-or-url> [--download] [--no-cache] [--json-errors]
 ft myft [--limit N] [--download-audio] [--no-cache] [--json-errors]
+ft search "<query>" [--limit N] [--date-from YYYYMMDD] [--date-to YYYYMMDD] [--no-cache] [--json-errors]
 ```
 
 All commands print one JSON object to stdout with `"schema_version": 1`. Errors go to stderr; `--json-errors` mirrors them to stdout as `{"error": {"code", "message"}}`.
@@ -39,7 +40,7 @@ The CLI never prompts. Cookie problems surface as `SESSION_EXPIRED` (exit 2) on 
 
 ## Caching
 
-Tiered file cache in `cache/`. Article + MP3 = 30d. Headlines + MyFT + audio-availability = 1h. `--no-cache` bypasses on read+write.
+Tiered file cache in `cache/`. Article + MP3 + search results = 30d. Headlines + MyFT + audio-availability = 1h. `--no-cache` bypasses on read+write.
 
 ## Example agent workflow
 

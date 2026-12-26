@@ -5,8 +5,10 @@
   morning/front-page headline path.
 * `via="graphql"`: hits shared-data.dowjones.io/gateway/graphql with a
   persisted `summaryCollectionContent` query for named collections such as
-  most-popular. Cookie required since mid-2026, so this is no longer the
-  default headline source.
+  most-popular. The persisted-query hash rotates with WSJ deploys, so it is
+  resolved from Calibre's wsj.recipe (24h cache) with a pinned fallback.
+  Cookie required since mid-2026, so this is no longer the default headline
+  source.
 * `via="html"` (legacy): scrapes the print-edition HTML at
   /print-edition/{YYYYMMDD}/frontpage. Body-rich but subject to Datadome
   bot protection and the 24h cookie cycle.
@@ -15,13 +17,14 @@ All transports normalize to the same article schema so downstream code
 (data_as_podcasts, agents) doesn't care which path produced the data.
 """
 from __future__ import annotations
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from ._next_data import extract_next_data, page_props
 from .audio import resolve_audio_for_id
 from .cache import Cache, TTL_HEADLINES
-from .client import NotFoundError, WSJClient
+from .client import NotFoundError, SessionExpiredError, UpstreamError, WSJClient
 
 # --- HTML (print-edition) ------------------------------------------------
 
@@ -34,7 +37,19 @@ SECTION_KEYS = (
 
 # --- GraphQL (Apollo persisted-query gateway) ----------------------------
 
-SUMMARY_COLLECTION_HASH = (
+# WSJ rotates the persisted-query hash for summaryCollectionContent with app
+# deploys (it worked on 2026-10-07 and was gone by 2026-12-26). Calibre's
+# wsj.recipe tracks the current value, so fetch it instead of maintaining our
+# own; PINNED_SUMMARY_COLLECTION_HASH is the fallback for when GitHub is
+# unreachable. The pinned hash speaks the legacy variables shape
+# (articleLimitPerCollection); the calibre hash takes {"id": ...} and the
+# limit is applied client-side.
+CALIBRE_RECIPE_URL = (
+    "https://raw.githubusercontent.com/kovidgoyal/calibre/master/recipes/wsj.recipe"
+)
+TTL_CALIBRE_HASH = 24 * 3600
+
+PINNED_SUMMARY_COLLECTION_HASH = (
     "47247cb3777898df3cf6c9b917e200fecc2f16274ef75225a9d9338e190ff4cc"
 )
 # Collection IDs observed in the WSJ web bundle. Friendly aliases mapped
@@ -45,6 +60,14 @@ COLLECTION_ALIASES = {
     "breaking": "BreakingNews_1",
 }
 DEFAULT_COLLECTION = "MOST-POP-WSJ-NO-OPN_1"
+
+# The gateway rejects summaryCollectionContent requests whose
+# articleLimitPerCollection exceeds this with a bare 403 (observed threshold:
+# <=10 pass, >=15 blocked, ~2026-10-07). The base client maps any 401/403 to
+# SessionExpiredError, so a scrape-wall looks exactly like a dead cookie. When
+# a blocked limit 403s, we retry once at the ceiling instead of blaming the
+# session; a 403 AT the ceiling is then treated as genuine expiry.
+GRAPHQL_LIMIT_CEILING = 10
 
 
 def get_headlines(
@@ -216,6 +239,22 @@ def _homepage_byline(item: dict) -> Optional[str]:
     return None
 
 
+def _flashline_text(flat: dict, mobile: dict) -> Optional[str]:
+    """Normalize flashline to a plain string.
+
+    flattenedSummary serves a bare string, mobileSummary a {'text': ...} node.
+    A node without text (styling-only) yields None rather than the dict.
+    """
+    for node in (flat.get("flashline"), mobile.get("flashline")):
+        if isinstance(node, dict):
+            text = node.get("text")
+            if text:
+                return str(text)
+        elif node:
+            return str(node)
+    return None
+
+
 def _walk_dicts(value):
     if isinstance(value, dict):
         yield value
@@ -227,6 +266,38 @@ def _walk_dicts(value):
 
 
 # ─── GraphQL path ────────────────────────────────────────────────────────
+
+
+def _fetch_calibre_hash(client: WSJClient) -> Optional[str]:
+    """Extract the current summaryCollectionContent persisted-query hash from
+    Calibre's wsj.recipe (its maintainers re-capture it whenever WSJ rotates).
+    Returns None when the recipe is unreachable or no SectionQuery hash."""
+    try:
+        text = client.get_public_html(CALIBRE_RECIPE_URL, space=False)
+    except Exception:
+        return None
+    m = re.search(
+        r'SectionQuery.*?sha256Hash\\?":\\?"([0-9a-f]{64})',
+        text, re.S,
+    )
+    return m.group(1) if m else None
+
+
+def _resolve_summary_collection_hash(
+    client: WSJClient, cache: Cache, no_cache: bool,
+) -> tuple[str, str]:
+    """Returns (hash, source). Source is 'calibre' (freshly fetched),
+    'calibre-cached' (may be stale if WSJ rotated since caching), or 'pinned'
+    (offline fallback when Calibre is unreachable)."""
+    cached = None if no_cache else cache.get_json("GET", CALIBRE_RECIPE_URL, TTL_CALIBRE_HASH)
+    if isinstance(cached, dict) and cached.get("sha256Hash"):
+        return cached["sha256Hash"], "calibre-cached"
+    fetched = _fetch_calibre_hash(client)
+    if fetched:
+        if not no_cache:
+            cache.set_json("GET", CALIBRE_RECIPE_URL, {"sha256Hash": fetched})
+        return fetched, "calibre"
+    return PINNED_SUMMARY_COLLECTION_HASH, "pinned"
 
 
 def _get_headlines_via_graphql(
@@ -245,20 +316,63 @@ def _get_headlines_via_graphql(
         if collection else DEFAULT_COLLECTION
     )
 
-    variables = {
-        "articleLimitPerCollection": max(limit, 1) if limit > 0 else 40,
-        "flattenCollections": True,
-        "summaryCollectionContentId": collection_id,
-    }
+    sha, source = _resolve_summary_collection_hash(client, cache, no_cache)
+    if source == "pinned":
+        variables = {
+            "articleLimitPerCollection": max(limit, 1) if limit > 0 else 40,
+            "flattenCollections": True,
+            "summaryCollectionContentId": collection_id,
+        }
+    else:
+        # The calibre-registered query takes the collection id and returns the
+        # whole collection; the requested limit is applied client-side below.
+        variables = {"id": collection_id}
 
+    # One stable cache token for both Calibre sources ('calibre' and
+    # 'calibre-cached' resolve the same recipe); 'pinned' uses different
+    # variables, so it must keep its own key.
+    src_token = "calibre" if source != "pinned" else "pinned"
     cache_url = (
-        f"{WSJClient.GRAPHQL_BASE}?op=summaryCollectionContent&col={collection_id}&n="
-        f"{variables['articleLimitPerCollection']}"
+        f"{WSJClient.GRAPHQL_BASE}?op=summaryCollectionContent&col={collection_id}"
+        f"&src={src_token}&n={variables.get('articleLimitPerCollection', 'all')}"
     )
     payload = None if no_cache else cache.get_json("GET", cache_url, TTL_HEADLINES)
+    degraded_from = None
     if payload is None:
-        payload = client.graphql_get(SUMMARY_COLLECTION_HASH, variables, space=False)
-        cache.set_json("GET", cache_url, payload)
+        try:
+            payload = client.graphql_get(sha, variables, space=False)
+        except SessionExpiredError:
+            requested = variables.get("articleLimitPerCollection")
+            if requested is None or requested <= GRAPHQL_LIMIT_CEILING:
+                raise  # at a safe limit — the session really is the problem
+            # Scrape-wall false positive: the 403 tracked with our oversized
+            # limit, not the cookie. Retry once at the ceiling.
+            degraded_from = requested
+            variables["articleLimitPerCollection"] = GRAPHQL_LIMIT_CEILING
+            cache_url = (
+                f"{WSJClient.GRAPHQL_BASE}?op=summaryCollectionContent"
+                f"&col={collection_id}&src={src_token}&n={GRAPHQL_LIMIT_CEILING}"
+            )
+            payload = client.graphql_get(sha, variables, space=False)
+        except UpstreamError as exc:
+            if "PersistedQueryNotFound" not in str(exc) or source != "calibre-cached":
+                raise
+            # The cached calibre hash went stale — WSJ rotated it again.
+            # Re-fetch the recipe once, bypassing the 24h cache.
+            fresh = _fetch_calibre_hash(client)
+            if not fresh:
+                raise
+            sha, source = fresh, "calibre"
+            variables = {"id": collection_id}
+            cache_url = (
+                f"{WSJClient.GRAPHQL_BASE}?op=summaryCollectionContent&col={collection_id}"
+                f"&src={source}&n=all"
+            )
+            payload = client.graphql_get(sha, variables, space=False)
+            if not no_cache:
+                cache.set_json("GET", CALIBRE_RECIPE_URL, {"sha256Hash": fresh})
+        if not no_cache:
+            cache.set_json("GET", cache_url, payload)
 
     items = (
         ((payload.get("data") or {}).get("summaryCollectionContent") or {})
@@ -293,7 +407,7 @@ def _get_headlines_via_graphql(
         })
         out.append(normalized)
 
-    return {
+    result = {
         "schema_version": 1,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "via": "graphql",
@@ -301,6 +415,12 @@ def _get_headlines_via_graphql(
         "edition_date": None,
         "articles": out,
     }
+    if degraded_from is not None:
+        result["graphql_note"] = (
+            f"gateway blocked articleLimitPerCollection={degraded_from} (403); "
+            f"retried at ceiling {GRAPHQL_LIMIT_CEILING}"
+        )
+    return result
 
 
 def _normalize_graphql_item(item: dict) -> Optional[dict]:
@@ -310,8 +430,13 @@ def _normalize_graphql_item(item: dict) -> Optional[dict]:
     if not article_id or not url:
         return None
     flat = content.get("flattenedSummary") or {}
-    headline = (flat.get("headline") or {}).get("text")
     mobile = content.get("mobileSummary") or {}
+    # The gateway's current persisted query (mirrored from Calibre's recipe)
+    # serves headline/flashline in the mobile summary; the older shape used
+    # flattenedSummary.
+    headline = (flat.get("headline") or {}).get("text") or (
+        mobile.get("headline") or {}
+    ).get("text")
     desc = (((mobile.get("description") or {}).get("content")) or {}).get("text")
     if not desc:
         descs = flat.get("descriptions") or []
@@ -329,16 +454,18 @@ def _normalize_graphql_item(item: dict) -> Optional[dict]:
             image_url = (
                 src["baseUrl"].rstrip("/") + "/" + src["path"].lstrip("/")
             )
+    byline_obj = content.get("articleByline") or {}
+    byline = (byline_obj.get("flattened") or {}).get("text")
     return {
         "url": url,
         "article_id": article_id,
         "headline": headline,
         "summary": desc,
         "section": content.get("sectionName"),
-        "flashline": flat.get("flashline"),
+        "flashline": _flashline_text(flat, mobile),
         "published": content.get("publishedDateTimeUtc"),
         "image_url": image_url,
-        "byline": None,
+        "byline": byline,
         "breaking_news": bool(content.get("breakingNews")),
     }
 

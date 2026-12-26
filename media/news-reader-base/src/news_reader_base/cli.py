@@ -17,6 +17,7 @@ def add_common_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument(
         "--json-errors",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Also emit structured {'error': ...} JSON on stdout when failing.",
     )
     sp.add_argument("--no-cache", action="store_true")
